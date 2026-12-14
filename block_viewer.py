@@ -3,6 +3,7 @@
 
 import io
 import base64
+from functools import lru_cache
 from pathlib import Path
 from dataclasses import dataclass
 import xml.etree.ElementTree as ET
@@ -102,6 +103,7 @@ class ViewerState:
         self.base_dir: Path | None = None
         self.pairs: list[tuple[Path, Path]] = []
         self.current_pair_index = 0
+        self.loaded_pair_index: int | None = None
         self.blocks: list[TextBlock] = []
         self.page_width = 0
         self.page_height = 0
@@ -115,17 +117,21 @@ class ViewerState:
             self.load_current_file()
 
     def load_current_file(self):
-        if not self.pairs:
+        if not self.pairs or self.loaded_pair_index == self.current_pair_index:
             return
         xml_path, image_path = self.pairs[self.current_pair_index]
         self.blocks, self.page_width, self.page_height = parse_alto_blocks(xml_path)
+        self.get_block_image.cache_clear()
         try:
             with Image.open(image_path) as img:
-                self.image = img.convert("RGB").copy()
+                # Keep grayscale pages as they are; only the crops need colour
+                self.image = img.copy() if img.mode in ("RGB", "L") else img.convert("RGB")
         except Exception as e:
             print(f"Error loading image: {e}")
             self.image = None
+        self.loaded_pair_index = self.current_pair_index
 
+    @lru_cache(maxsize=64)
     def get_block_image(self, block_index: int) -> str | None:
         """Get base64-encoded PNG of a block with bounding boxes."""
         if self.image is None or block_index >= len(self.blocks):
@@ -150,7 +156,7 @@ class ViewerState:
         crop_x2 = min(self.image.width, img_x + img_w + padding)
         crop_y2 = min(self.image.height, img_y + img_h + padding)
 
-        cropped = self.image.crop((crop_x1, crop_y1, crop_x2, crop_y2))
+        cropped = self.image.crop((crop_x1, crop_y1, crop_x2, crop_y2)).convert("RGB")
 
         # Draw bounding boxes
         draw = ImageDraw.Draw(cropped)
@@ -198,6 +204,8 @@ def index():
 
 @app.route("/api/load_file/<int:file_index>")
 def load_file(file_index: int):
+    if not 0 <= file_index < len(state.pairs):
+        return jsonify({"error": "File not found"}), 404
     state.current_pair_index = file_index
     state.load_current_file()
     return jsonify({"total_blocks": len(state.blocks)})

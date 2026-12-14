@@ -4,6 +4,7 @@
 from flask import Flask, render_template, send_file, jsonify, request
 from pathlib import Path
 from dataclasses import dataclass
+from functools import lru_cache
 import xml.etree.ElementTree as ET
 import io
 
@@ -53,12 +54,13 @@ class ComposedBlock:
     id: str
 
 
-# Global state and caches
+# Longest side of the page image at 100% zoom, and the upscale limit
+BASE_DISPLAY_SIZE = 3200
+MAX_BASE_SCALE = 4.0
+
+# Global state
 _pairs: list[tuple[Path, Path]] = []
 _base_dir: Path | None = None
-_xml_cache: dict[Path, tuple] = {}
-_image_dims_cache: dict[Path, tuple[int, int]] = {}
-_rendered_image_cache: dict[tuple, bytes] = {}  # (path, zoom) -> JPEG bytes
 
 
 def parse_alto_xml(xml_path: Path) -> tuple[list[TextBox], list[TextLine], list[Illustration], list[ComposedBlock], int, int]:
@@ -122,19 +124,86 @@ def init_pairs():
             _pairs = find_ocr_pairs(_base_dir)
 
 
-def get_parsed_xml(xml_path: Path):
-    """Get parsed XML data, using cache if available."""
-    if xml_path not in _xml_cache:
-        _xml_cache[xml_path] = parse_alto_xml(xml_path)
-    return _xml_cache[xml_path]
-
-
+@lru_cache(maxsize=None)
 def get_image_dims(image_path: Path) -> tuple[int, int]:
-    """Get image dimensions, using cache if available."""
-    if image_path not in _image_dims_cache:
-        with Image.open(image_path) as img:
-            _image_dims_cache[image_path] = (img.width, img.height)
-    return _image_dims_cache[image_path]
+    """Get image dimensions (reads only the header)."""
+    with Image.open(image_path) as img:
+        return img.width, img.height
+
+
+def get_base_scale(image_path: Path) -> float:
+    """Scale from original image pixels to display pixels at 100% zoom."""
+    img_width, img_height = get_image_dims(image_path)
+    return min(BASE_DISPLAY_SIZE / img_width, BASE_DISPLAY_SIZE / img_height, MAX_BASE_SCALE)
+
+
+@lru_cache(maxsize=None)
+def get_page_data(index: int) -> dict:
+    """Page data with box coordinates in display pixels at 100% zoom.
+
+    The client multiplies by the zoom factor, so zooming needs no new request.
+    """
+    xml_path, image_path = _pairs[index]
+    boxes, lines, illustrations, composed_blocks, page_width, page_height = parse_alto_xml(xml_path)
+
+    img_width, img_height = get_image_dims(image_path)
+    base_scale = get_base_scale(image_path)
+    scale_x = img_width / page_width * base_scale
+    scale_y = img_height / page_height * base_scale
+
+    def scale_box(b):
+        return {
+            "x": round(b.x * scale_x, 2),
+            "y": round(b.y * scale_y, 2),
+            "width": round(b.width * scale_x, 2),
+            "height": round(b.height * scale_y, 2),
+        }
+
+    return {
+        "filename": xml_path.stem,
+        "total_pages": len(_pairs),
+        "display_width": round(img_width * base_scale, 2),
+        "display_height": round(img_height * base_scale, 2),
+        "boxes": [{**scale_box(b), "content": b.content} for b in boxes],
+        "lines": [scale_box(line) for line in lines],
+        "illustrations": [{**scale_box(i), "type": i.type} for i in illustrations],
+        "composed_blocks": [{**scale_box(c), "id": c.id} for c in composed_blocks],
+    }
+
+
+@lru_cache(maxsize=2)
+def load_image(image_path: Path, reduce: int) -> Image.Image:
+    """Decode an image; JPEG 2000 is decoded at 1/2**reduce resolution, which is much faster."""
+    with Image.open(image_path) as img:
+        if reduce and img.format == "JPEG2000":
+            img.reduce = reduce
+        img.load()
+        if img.mode not in ("RGB", "L"):
+            return img.convert("RGB")
+        return img.copy()
+
+
+@lru_cache(maxsize=32)
+def render_image(image_path: Path, zoom: int) -> bytes:
+    """Return the page image as JPEG bytes, scaled for the given zoom."""
+    orig_width, orig_height = get_image_dims(image_path)
+    img_scale = get_base_scale(image_path) * zoom / 100.0
+    display_width = max(1, int(orig_width * img_scale))
+    display_height = max(1, int(orig_height * img_scale))
+
+    # Decode at the lowest resolution that is still at least the display size
+    reduce = 0
+    while (reduce < 5
+           and orig_width >> (reduce + 1) >= display_width
+           and orig_height >> (reduce + 1) >= display_height):
+        reduce += 1
+
+    image = load_image(image_path, reduce)
+    image = image.resize((display_width, display_height), Image.Resampling.BILINEAR)
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="JPEG", quality=85)
+    return buffer.getvalue()
 
 
 @app.route("/")
@@ -162,46 +231,8 @@ def api_page(index: int):
     if not _pairs or index < 0 or index >= len(_pairs):
         return jsonify({"error": "Page not found"})
 
-    xml_path, image_path = _pairs[index]
-    boxes, lines, illustrations, composed_blocks, page_width, page_height = get_parsed_xml(xml_path)
-
-    zoom = int(request.args.get("zoom", 100))
-    zoom_factor = zoom / 100.0
-
     try:
-        img_width, img_height = get_image_dims(image_path)
-        base_scale = min(3200 / img_width, 3200 / img_height, 4.0)
-        img_scale = base_scale * zoom_factor
-        display_width = int(img_width * img_scale)
-        display_height = int(img_height * img_scale)
-
-        box_scale_x = img_width / page_width
-        box_scale_y = img_height / page_height
-
-        def scale_box(b):
-            return {
-                "x": int(b.x * box_scale_x * img_scale),
-                "y": int(b.y * box_scale_y * img_scale),
-                "width": int(b.width * box_scale_x * img_scale),
-                "height": int(b.height * box_scale_y * img_scale)
-            }
-
-        scaled_boxes = [{**scale_box(b), "content": b.content} for b in boxes]
-        scaled_lines = [scale_box(l) for l in lines]
-        scaled_illustrations = [{**scale_box(i), "type": i.type} for i in illustrations]
-        scaled_composed_blocks = [{**scale_box(c), "id": c.id} for c in composed_blocks]
-
-        return jsonify({
-            "filename": xml_path.stem,
-            "total_pages": len(_pairs),
-            "display_width": display_width,
-            "display_height": display_height,
-            "boxes": scaled_boxes,
-            "lines": scaled_lines,
-            "illustrations": scaled_illustrations,
-            "composed_blocks": scaled_composed_blocks
-        })
-
+        return jsonify(get_page_data(index))
     except Exception as e:
         return jsonify({"error": str(e)})
 
@@ -214,42 +245,19 @@ def api_image(index: int):
     if not _pairs or index < 0 or index >= len(_pairs):
         return "Not found", 404
 
-    xml_path, image_path = _pairs[index]
-    zoom = int(request.args.get("zoom", 100))
-
-    # Check cache
-    cache_key = (image_path, zoom)
-    if cache_key in _rendered_image_cache:
-        buffer = io.BytesIO(_rendered_image_cache[cache_key])
-        return send_file(buffer, mimetype="image/jpeg")
-
-    zoom_factor = zoom / 100.0
+    _, image_path = _pairs[index]
+    zoom = request.args.get("zoom", 100, type=int)
+    if not 1 <= zoom <= 400:
+        return "Invalid zoom", 400
 
     try:
-        image = Image.open(image_path)
-        orig_width, orig_height = image.width, image.height
-
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-
-        base_scale = min(3200 / orig_width, 3200 / orig_height, 4.0)
-        img_scale = base_scale * zoom_factor
-        display_width = int(orig_width * img_scale)
-        display_height = int(orig_height * img_scale)
-
-        image = image.resize((display_width, display_height), Image.Resampling.BILINEAR)
-
-        buffer = io.BytesIO()
-        image.save(buffer, format="JPEG", quality=85)
-        jpeg_bytes = buffer.getvalue()
-
-        _rendered_image_cache[cache_key] = jpeg_bytes
-
-        buffer.seek(0)
-        return send_file(buffer, mimetype="image/jpeg")
-
+        jpeg_bytes = render_image(image_path, zoom)
     except Exception as e:
         return str(e), 500
+
+    response = send_file(io.BytesIO(jpeg_bytes), mimetype="image/jpeg")
+    response.cache_control.max_age = 3600
+    return response
 
 
 def main():

@@ -216,3 +216,18 @@ body {
     height: 100%;
     color: #aaa;
 }
+
+/* Overlay visibility, toggled by the legend checkboxes */
+.hide-composed-block .composed-block,
+.hide-composed-block .left-composed-block,
+.hide-illustration .illustration,
+.hide-illustration .left-illustration,
+.hide-text-line .text-line,
+.hide-text-line .left-text-line,
+.hide-string .left-string {
+    display: none;
+}
+
+.hide-string .text-box {
+    border: none;
+}
